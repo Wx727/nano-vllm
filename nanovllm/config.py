@@ -36,6 +36,7 @@ class Config:
     gpu_memory_utilization: float = 0.9  # GPU 显存利用率（0-1）
     tensor_parallel_size: int = 1        # 张量并行度（1-8）
     enforce_eager: bool = False          # 是否禁用 CUDA Graph
+    enable_chunked_prefill: bool = True  # 是否启用 Chunked Prefill（长 prompt 分块 + 混合调度）
     hf_config: AutoConfig | None = None  # HuggingFace 模型配置（自动加载）
     eos: int = -1                        # EOS token id（由 tokenizer 设置）
     kvcache_block_size: int = 256        # KV Cache 块大小（token 数）

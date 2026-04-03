@@ -48,6 +48,8 @@ class Sequence:
         self.num_tokens = len(self.token_ids)   # 当前序列的总 token 数
         self.num_prompt_tokens = len(token_ids) # prompt 部分的 token 数（固定不变）
         self.num_cached_tokens = 0              # Prefix Cache 命中的 token 数（allocate 时设置）
+        self.num_computed_tokens = 0            # Chunked Prefill：已完成计算的 prompt token 数
+        self.chunked_prefill_end = 0            # Chunked Prefill：本轮 prefill 要计算到哪个 token
         self.block_table = []                   # KV Cache 块映射表（由 BlockManager 填充）
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
@@ -58,6 +60,11 @@ class Sequence:
 
     def __getitem__(self, key):
         return self.token_ids[key]
+
+    @property
+    def is_prefill(self):
+        """Chunked Prefill：是否还在 prefill 阶段（prompt 尚未全部计算完）"""
+        return self.num_computed_tokens < self.num_prompt_tokens
 
     @property
     def is_finished(self):
@@ -110,12 +117,15 @@ class Sequence:
         优化：decode 阶段只传 last_token（前面的 token 已在 KV Cache 中），
         减少跨进程通信的数据量
         """
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table,
+        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_computed_tokens,
+                self.chunked_prefill_end,
+                self.block_table,
                 self.token_ids if self.num_completion_tokens == 0 else self.last_token)
 
     def __setstate__(self, state):
         """反序列化（从跨进程传输恢复）"""
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table = state[:-1]
+        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_computed_tokens, \
+            self.chunked_prefill_end, self.block_table = state[:-1]
         if self.num_completion_tokens == 0:
             self.token_ids = state[-1]   # prefill 阶段：恢复完整 token_ids
         else:

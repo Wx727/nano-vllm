@@ -377,6 +377,103 @@ class ModelRunner:
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
+    def prepare_chunked_prefill(self, seqs: list[Sequence]):
+        """
+        Chunked Prefill 混合 batch 数据准备：统一处理 prefill chunk + decode 序列
+
+        与 prepare_prefill 的核心区别：
+          1. prefill 序列只处理 [num_computed_tokens, chunked_prefill_end) 范围的 token（一个 chunk）
+          2. decode 序列的 seqlen_q=1，和 prefill 序列统一放在 cu_seqlens_q 中
+          3. 所有序列都提供 block_tables（decode 必须从 KV Cache 读历史 K/V，
+             partial prefill 也需要读已计算的 chunk 的 K/V）
+
+        关键设计：
+          统一用 flash_attn_varlen_func 处理整个混合 batch。
+          每个序列在 cu_seqlens_q 中贡献不同的 Q 长度：
+            - prefill chunk: seqlen_q = chunk_size（可能 > 1）
+            - decode:        seqlen_q = 1
+          每个序列在 cu_seqlens_k 中贡献不同的 K 长度：
+            - prefill chunk: seqlen_k = chunked_prefill_end（已算 + 本次 chunk 的所有 token）
+            - decode:        seqlen_k = len(seq)（所有历史 token）
+
+        slot_mapping 的差异：
+          - prefill chunk: 本次 chunk 中每个 token 的 KV Cache 写入位置
+          - decode:        只有 1 个 token 的写入位置
+
+        示例（两个 prefill chunk + 两个 decode）：
+          prefill_A: chunk 处理 token[100:200], seqlen_q=100, seqlen_k=200
+          prefill_B: chunk 处理 token[0:50],    seqlen_q=50,  seqlen_k=50
+          decode_C:  seqlen_q=1, seqlen_k=500
+          decode_D:  seqlen_q=1, seqlen_k=300
+
+          cu_seqlens_q = [0, 100, 150, 151, 152]
+          cu_seqlens_k = [0, 200, 250, 750, 1050]
+        """
+        input_ids = []
+        positions = []
+        cu_seqlens_q = [0]
+        cu_seqlens_k = [0]
+        max_seqlen_q = 0
+        max_seqlen_k = 0
+        slot_mapping = []
+
+        for seq in seqs:
+            if seq.is_prefill:
+                # ── Prefill chunk ──
+                # 起始位置 = max(已计算, 已缓存)（首次 prefill 时，cached > computed 是可能的）
+                start = max(seq.num_computed_tokens, seq.num_cached_tokens)
+                end = seq.chunked_prefill_end   # scheduler 设置的本次 chunk 结束位置
+
+                # 需要计算的 token
+                input_ids.extend(seq[start:end])
+
+                # RoPE 绝对位置（从 start 开始，不是从 0）
+                positions.extend(list(range(start, end)))
+
+                # Q 长度 = 本次 chunk 大小，K 长度 = 从开头到 chunk 结束（历史 + 本次）
+                seqlen_q = end - start
+                seqlen_k = end    # 需要 attend 从 token[0] 到 token[end-1] 的所有 KV
+                cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
+                cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
+                max_seqlen_q = max(seqlen_q, max_seqlen_q)
+                max_seqlen_k = max(seqlen_k, max_seqlen_k)
+
+                # slot_mapping：本次 chunk 中每个 token 的 KV Cache 写入位置
+                for pos in range(start, end):
+                    block_idx = pos // self.block_size
+                    block_offset = pos % self.block_size
+                    slot = seq.block_table[block_idx] * self.block_size + block_offset
+                    slot_mapping.append(slot)
+            else:
+                # ── Decode ──
+                input_ids.append(seq.last_token)           # 只有最新 1 个 token
+                positions.append(len(seq) - 1)             # 最后一个位置
+
+                seqlen_q = 1
+                seqlen_k = len(seq)                        # attend 所有历史 token
+                cu_seqlens_q.append(cu_seqlens_q[-1] + 1)
+                cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
+                max_seqlen_q = max(1, max_seqlen_q)
+                max_seqlen_k = max(seqlen_k, max_seqlen_k)
+
+                # slot_mapping：最新 token 的 KV Cache 写入位置
+                slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
+
+        # Chunked Prefill 模式下，一定需要 block_tables
+        # 因为无论是 decode 还是 partial prefill，都需要从 KV Cache 读取历史 K/V
+        block_tables = self.prepare_block_tables(seqs)
+
+        # 转为 GPU 张量
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+
+        # 统一走 prefill 路径（is_prefill=True），Flash Attention 用 varlen 模式处理整个 batch
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        return input_ids, positions
+
     def prepare_decode(self, seqs: list[Sequence]):
         """
         Decode 阶段数据准备：每个 Sequence 只处理最新生成的 1 个 token
@@ -476,20 +573,35 @@ class ModelRunner:
         完整的推理流程：数据准备 → 模型前向 → 采样
 
         流程：
-          1. prepare_prefill/decode(): 将 Sequence 列表转为 GPU 张量，设置全局 context
+          1. prepare_xxx(): 将 Sequence 列表转为 GPU 张量，设置全局 context
           2. run_model(): 执行模型前向，得到 logits
           3. sampler(): 根据 temperature 采样，得到 token_ids
           4. reset_context(): 清除全局 context
 
+        三种数据准备路径：
+          - Chunked Prefill 模式（enable_chunked_prefill=True 且非 warmup）：
+            使用 prepare_chunked_prefill()，统一处理 prefill chunk + decode 混合 batch
+          - 普通 Prefill：使用 prepare_prefill()
+          - Decode：使用 prepare_decode()
+
         参数:
             seqs:       Sequence 列表（由 Scheduler 提供）
-            is_prefill: True=prefill 阶段，False=decode 阶段
+            is_prefill: True=prefill 阶段（包括混合 batch），False=纯 decode 阶段
 
         返回:
             token_ids:  每个 Sequence 生成的下一个 token ID 列表
                        仅 rank 0 返回有效值（多 GPU 时只有主进程做采样）
         """
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+        # 判断是否使用 chunked prefill 数据准备
+        # 条件：启用了 chunked prefill 且不是 warmup（warmup 时 seqs 没有 block_table）
+        use_chunked = self.config.enable_chunked_prefill and is_prefill and seqs[0].block_table
+        if use_chunked:
+            input_ids, positions = self.prepare_chunked_prefill(seqs)
+        elif is_prefill:
+            input_ids, positions = self.prepare_prefill(seqs)
+        else:
+            input_ids, positions = self.prepare_decode(seqs)
+
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
         token_ids = self.sampler(logits, temperatures).tolist() if self.rank == 0 else None

@@ -134,9 +134,10 @@ class BlockManager:
         前置条件：block_id 必须是空闲的（ref_count == 0）
         操作：reset() → 从 free 移到 used
 
-        被两个地方调用：
-          1. allocate() 中 cache miss 时，分配新块
-          2. may_append() 中 decode 阶段需要新块时
+        被三个地方调用：
+          1. allocate() 中 cache miss 时，分配新块（路径 1）
+          2. allocate() 中 cache hit 但块已空闲时，重新激活（路径 3）
+          3. may_append() 中 decode 阶段需要新块时
         """
         block = self.blocks[block_id]
         assert block.ref_count == 0    # 必须是空闲块
