@@ -106,9 +106,11 @@ class QKVParallelLinear(ColumnParallelLinear):
         tp_size = dist.get_world_size()
         total_num_kv_heads = total_num_kv_heads or total_num_heads
         self.head_size = head_size
+        self.total_num_kv_heads = total_num_kv_heads
         self.num_heads = divide(total_num_heads, tp_size)
-        self.num_kv_heads = divide(total_num_kv_heads, tp_size)
-        output_size = (total_num_heads + 2 * total_num_kv_heads) * self.head_size
+        self.num_kv_heads = max(1, total_num_kv_heads // tp_size)
+        effective_num_kv_heads = self.num_kv_heads * tp_size
+        output_size = (total_num_heads + 2 * effective_num_kv_heads) * self.head_size
         super().__init__(hidden_size, output_size, bias)
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str):
@@ -117,15 +119,24 @@ class QKVParallelLinear(ColumnParallelLinear):
         if loaded_shard_id == "q":
             shard_size = self.num_heads * self.head_size
             shard_offset = 0
+            chunk_idx = self.tp_rank
         elif loaded_shard_id == "k":
             shard_size = self.num_kv_heads * self.head_size
             shard_offset = self.num_heads * self.head_size
+            chunk_idx = self._kv_chunk_idx()
         else:
             shard_size = self.num_kv_heads * self.head_size
             shard_offset = self.num_heads * self.head_size + self.num_kv_heads * self.head_size
+            chunk_idx = self._kv_chunk_idx()
         param_data = param_data.narrow(self.tp_dim, shard_offset, shard_size)
-        loaded_weight = loaded_weight.chunk(self.tp_size, self.tp_dim)[self.tp_rank]
+        loaded_weight = loaded_weight.narrow(self.tp_dim, chunk_idx * shard_size, shard_size)
         param_data.copy_(loaded_weight)
+
+    def _kv_chunk_idx(self):
+        if self.tp_size <= self.total_num_kv_heads:
+            return self.tp_rank
+        replicas = self.tp_size // self.total_num_kv_heads
+        return self.tp_rank // replicas
 
 
 class RowParallelLinear(LinearBase):
